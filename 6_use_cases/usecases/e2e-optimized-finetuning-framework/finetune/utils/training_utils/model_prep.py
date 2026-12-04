@@ -1,11 +1,11 @@
-import importlib
+import importlib.util
 import logging
 import os
 import shutil
 from typing import Any, Dict
 
-from finetune.utils.logging_util import get_logger
-from finetune.utils.training_utils.training_constants import PEFT_METHODS
+from utils.logging_util import get_logger
+from utils.training_utils.training_constants import PEFT_METHODS
 
 logger = get_logger(__name__)
 
@@ -39,6 +39,31 @@ def setup_paths(configs: Dict[str, Any]) -> None:
     return configs
 
 
+def get_model_revision(configs: Dict[str, Any]) -> str:
+    """
+    Return the Hugging Face revision to load the base model and tokenizer from.
+
+    ``training.model_revision`` in ``configs/training.yaml`` should be a commit SHA:
+    a branch name such as ``main`` moves, so two runs could load different weights.
+    Falls back to ``main`` with a warning when the key is missing.
+
+    Args:
+        configs (dict): Configuration dictionary.
+
+    Returns:
+        str: The revision to pass to ``from_pretrained``.
+    """
+    training_cfg = configs["training"]
+    revision = training_cfg.get("model_revision")
+    if not revision:
+        logger.warning(
+            f"training.model_revision is not set; loading the moving 'main' branch of "
+            f"{training_cfg['model_id']}. Set it to a commit SHA for reproducible runs."
+        )
+        return "main"
+    return str(revision)
+
+
 peft_check = importlib.util.find_spec("peft")
 if peft_check:
     logging.info("loading torch and its components")
@@ -49,9 +74,9 @@ if peft_check:
         PromptEncoderConfig,
         PromptTuningConfig,
         get_peft_model,
-        prepare_model_for_int8_training,
+        prepare_model_for_kbit_training,
     )
-    from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     def print_trainable_parameters(model: torch.nn.Module) -> None:
         """
@@ -81,11 +106,13 @@ if peft_check:
             tuple: Tokenizer and model objects.
         """
         try:
+            revision = get_model_revision(configs)
             tokenizer = AutoTokenizer.from_pretrained(
                 configs["training"]["model_id"],
-                revision="main",  # Pin to main branch for consistency
+                revision=revision,  # Commit SHA from training.model_revision
                 trust_remote_code=False,  # Security: disable arbitrary code execution
-            )  # nosec B615 - revision pinned, trust_remote_code disabled
+                padding_side="left",  # Required for decoder-only models
+            )  # nosec B615 - revision from config (commit SHA), trust_remote_code disabled
             logger.info("Loaded tokenizer successfully")
 
             if configs["training"]["training_type"] in PEFT_METHODS:
@@ -103,20 +130,25 @@ if peft_check:
                 elif configs["training"]["training_type"] == "prompt_tuning":
                     peft_config = PromptTuningConfig(**peft_args)
 
-                load_in_8bit = configs["training"]["load_in_8bit"][
-                    configs["faster_transformer"]["fasttransformer"]
-                ]
+                load_in_8bit = configs["training"]["load_in_8bit"].get(
+                    configs.get("deployment", {}).get("engine") is not None, False
+                )
 
                 # Define common arguments
                 kwargs = {
                     "pretrained_model_name_or_path": configs["training"]["model_id"],
-                    "load_in_8bit": load_in_8bit,
-                    "revision": "main",  # Pin to main branch for consistency
+                    "revision": revision,  # Commit SHA from training.model_revision
                     "trust_remote_code": False,  # Security: disable arbitrary code execution
                 }
 
-                # Add conditional arguments
-                if configs["faster_transformer"]["fasttransformer"]:
+                # Add quantization config if 8-bit loading is enabled
+                if load_in_8bit:
+                    from transformers import BitsAndBytesConfig
+                    kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
+
+                # Add conditional arguments for optimized deployment
+                deploy_cfg = configs.get("deployment", {})
+                if deploy_cfg.get("engine"):
                     kwargs.update(
                         {
                             "device_map": "auto",
@@ -126,10 +158,10 @@ if peft_check:
                     )
                     logger.info("Currently loading model in float16")
 
-                # Load the model with the consolidated kwargs
-                model = AutoModelForSeq2SeqLM.from_pretrained(
+                # Load the model
+                model = AutoModelForCausalLM.from_pretrained(
                     **kwargs
-                )  # nosec B615 - revision pinned in kwargs, trust_remote_code disabled
+                )  # nosec B615 - revision from config (commit SHA), trust_remote_code disabled
 
                 if load_in_8bit:
                     model.save_pretrained(os.path.join(configs["model_dir"], "base_model"))
@@ -137,18 +169,15 @@ if peft_check:
                         f"Saved base model in INT-8 format at: {os.path.join(configs['model_dir'], 'base_model')}"
                     )
 
-                model = prepare_model_for_int8_training(model)
+                model = prepare_model_for_kbit_training(model)
                 model = get_peft_model(model, peft_config)
                 logger.info("Loading PEFT model successfully.")
             else:
-                model = AutoModelForSeq2SeqLM.from_pretrained(
-                    # TODO - @dayojohn based on @xiongyue's feedback, investigate if we should be loading the full model here instead of the PEFT model.
-                    # If so, we might need to adjust the path or how we load the model.
-                    # configs["model_id"],
+                model = AutoModelForCausalLM.from_pretrained(
                     configs["training"]["model_id"],
-                    revision="main",  # Pin to main branch for consistency
+                    revision=revision,  # Commit SHA from training.model_revision
                     trust_remote_code=False,  # Security: disable arbitrary code execution
-                )  # nosec B615 - revision pinned, trust_remote_code disabled
+                )  # nosec B615 - revision from config (commit SHA), trust_remote_code disabled
                 logger.info("Loading full foundational model successfully.")
 
             print_trainable_parameters(model)
@@ -156,6 +185,11 @@ if peft_check:
             # Check the device of the model
             device = next(model.parameters()).device
             logger.info(f"Model is on: {device}")
+
+            # Ensure pad token is set for decoder-only models
+            if tokenizer.pad_token is None:
+                tokenizer.pad_token = tokenizer.eos_token
+            model.generation_config.pad_token_id = tokenizer.pad_token_id
 
             return tokenizer, model
         except Exception as e:
@@ -176,5 +210,5 @@ def save_model(configs, model):
     )
 
     if configs["training"]["training_type"] in PEFT_METHODS:
-        if not configs["faster_transformer"].get("fasttransformer", False):
+        if not configs.get("deployment", {}).get("engine"):
             model.save_pretrained(os.path.join(configs["model_dir"], "peft_model"))

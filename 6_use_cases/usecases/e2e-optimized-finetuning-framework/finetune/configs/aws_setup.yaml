@@ -1,7 +1,7 @@
 # AWS Configuration
 # See AWS_SETUP.md for detailed setup instructions
 
-region_name: us-east-1
+region: us-east-2
 default_bucket: finetune-blog
 
 # role: arn:aws:iam::ACCOUNT_ID:role/ROLE_NAME

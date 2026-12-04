@@ -36,6 +36,7 @@ class MetadataManager:
         session = boto3.Session(profile_name=profile)
         self.s3_client = session.client("s3")
         self.sts_client = session.client("sts")
+        self.region = session.region_name or "us-east-1"
 
         # Get bucket name
         if bucket:
@@ -48,38 +49,26 @@ class MetadataManager:
         self.data = self._load()
 
     def _get_or_create_bucket(self, auto_create: bool) -> str:
-        """Get or create metadata bucket"""
+        """Get or create the per-account metadata bucket (encrypted, private)."""
         account_id = self.sts_client.get_caller_identity()["Account"]
         bucket_name = f"finetune-metadata-{account_id}"
 
-        try:
-            self.s3_client.head_bucket(Bucket=bucket_name)
-            return bucket_name
-        except ClientError:
-            if auto_create:
-                self.s3_client.create_bucket(Bucket=bucket_name)
-                # Enable encryption by default
-                self.s3_client.put_bucket_encryption(
-                    Bucket=bucket_name,
-                    ServerSideEncryptionConfiguration={
-                        "Rules": [
-                            {"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}
-                        ]
-                    },
-                )
-                # Block public access
-                self.s3_client.put_public_access_block(
-                    Bucket=bucket_name,
-                    PublicAccessBlockConfiguration={
-                        "BlockPublicAcls": True,
-                        "IgnorePublicAcls": True,
-                        "BlockPublicPolicy": True,
-                        "RestrictPublicBuckets": True,
-                    },
-                )
+        if not auto_create:
+            # Only verify existence; do not create.
+            try:
+                self.s3_client.head_bucket(Bucket=bucket_name)
                 return bucket_name
-            else:
-                raise ValueError(f"Bucket {bucket_name} does not exist and auto_create is False")
+            except ClientError:
+                raise ValueError(
+                    f"Bucket {bucket_name} does not exist and auto_create is False"
+                )
+
+        # Delegate creation to the shared helper (single source of truth).
+        # secure=True applies SSE-AES256 + public-access-block for metadata.
+        from utils.deployment_utils.file_operations import ensure_bucket_exists
+
+        ensure_bucket_exists(self.s3_client, bucket_name, self.region, secure=True)
+        return bucket_name
 
     def _load(self) -> Dict[str, Any]:
         """Load metadata from S3"""

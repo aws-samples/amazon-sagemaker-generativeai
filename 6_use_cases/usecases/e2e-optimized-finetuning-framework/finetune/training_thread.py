@@ -1,6 +1,6 @@
 # this training script is used for specific purpose of using FastTransformer for fast inference time. It uses all GPUs of training instance to train the model to accomodate the large model size. The model will be loaded in fp16 format to match the requirement of FastTransformer. The final model will be saved in merged form, which means the modified weights of the base model. No inference.py file will be saved and the output format is a folder that exactly the same as required by Fast Transformer saved in s3 bucket.
 
-import importlib
+import importlib.util
 import logging
 import os
 
@@ -13,11 +13,11 @@ if peft_check:
     from torch.utils.data import DataLoader
     from transformers import AutoTokenizer
 
-nltk.download("punkt")
+nltk.download("punkt_tab")
 
-from finetune.constants import TOKENIZERS_PARALLELISM
-from finetune.utils import import_yaml_files
-from finetune.utils.training_utils import (
+from constants import TOKENIZERS_PARALLELISM
+from utils import import_yaml_files
+from utils.training_utils import (
     InputDataset,
     deploy_model_preparation,
     evaluate_model,
@@ -30,7 +30,7 @@ from finetune.utils.training_utils import (
 )
 
 # Initialize logger
-from finetune.utils.logging_util import get_logger
+from utils.logging_util import get_logger
 
 logger = get_logger(__name__)
 

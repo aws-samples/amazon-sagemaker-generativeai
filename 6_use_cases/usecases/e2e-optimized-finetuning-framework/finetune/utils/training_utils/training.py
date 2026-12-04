@@ -1,8 +1,8 @@
-import importlib
+import importlib.util
 import logging
 from time import time
 
-from finetune.utils.logging_util import get_logger
+from utils.logging_util import get_logger
 
 logger = get_logger(__name__)
 
@@ -48,7 +48,6 @@ if peft_check:
             dict: Dictionary containing training loss, perplexity, and time spent.
         """
         device = configs["training"]["device"]
-        # use_fast_transformer = configs.get("faster_transformer", {}).get("fasttransformer", False)
 
         model.train()
         total_loss = 0

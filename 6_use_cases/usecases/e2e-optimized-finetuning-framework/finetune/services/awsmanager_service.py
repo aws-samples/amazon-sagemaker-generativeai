@@ -7,8 +7,8 @@ from botocore.exceptions import BotoCoreError, ClientError
 from sagemaker.session import Session
 from tenacity import retry, stop_after_attempt, wait_exponential
 
-from finetune.exceptions import SageMakerException
-from finetune.utils.logging_util import get_logger
+from exceptions import SageMakerException
+from utils.logging_util import get_logger
 
 logger = get_logger(__name__)
 
@@ -83,7 +83,7 @@ class AWSManager:
             # Set region: parameter > config > default
             self.region = (
                 region
-                or (configs.get("aws_setup", {}).get("region_name") if configs else None)
+                or (configs.get("aws_setup", {}).get("region") if configs else None)
                 or self.DEFAULT_REGION
             )
 
@@ -91,6 +91,12 @@ class AWSManager:
             self.profile_name = profile_name or (
                 configs.get("aws_setup", {}).get("profile_name") if configs else None
             )
+
+            # Make shipped-default bucket names unique per AWS account (deterministic,
+            # not randomized). Resolves the account ID via STS and rewrites both the
+            # data bucket and the deployment bucket in-place before they are read below.
+            if configs:
+                self._apply_account_unique_buckets(configs)
 
             self.bucket = configs["aws_setup"]["default_bucket"] if configs else None
 
@@ -136,6 +142,29 @@ class AWSManager:
                     f"Running in non-SageMaker environment. Region: {self.region}, Profile: {self.profile_name or 'default'}"
                 )
 
+    def _apply_account_unique_buckets(self, configs: Dict[str, Any]) -> None:
+        """
+        Resolve the caller's AWS account ID via STS and apply account-unique names
+        to the shipped-default data and deployment buckets (in place).
+
+        Deterministic and idempotent. If STS is unreachable, logs a warning and
+        leaves the configured names unchanged rather than failing construction.
+        """
+        # Import here to avoid a hard dependency cycle at module import time.
+        from utils.config_util import apply_account_unique_bucket_names
+
+        try:
+            session = boto3.Session(region_name=self.region, profile_name=self.profile_name)
+            account_id = session.client("sts").get_caller_identity()["Account"]
+        except (BotoCoreError, ClientError, KeyError) as e:
+            logger.warning(
+                f"Could not resolve AWS account ID for unique bucket naming: {e}. "
+                "Using configured bucket names as-is."
+            )
+            return
+
+        apply_account_unique_bucket_names(configs, account_id, region=self.region)
+
     @retry(
         stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10), reraise=True
     )
@@ -163,31 +192,6 @@ class AWSManager:
         except (BotoCoreError, ClientError) as e:
             logger.error(f"Failed to create SageMaker session: {e}")
             raise SageMakerException(f"Failed to create SageMaker session: {e}") from e
-
-    def write_cmd_credentials(self):
-        """
-        Generate AWS credential environment variables for CLI commands.
-
-        Returns:
-            str: Environment variables string for AWS CLI, or empty string if using IAM roles.
-        """
-        # When running in SageMaker or with IAM roles, credentials are automatically handled
-        # by the instance profile, so we don't need to pass explicit credentials
-        if not hasattr(self, "credentials") or self.credentials is None:
-            logger.info("Using IAM role credentials (no explicit credentials needed)")
-            return ""
-
-        # If explicit credentials are available, format them for AWS CLI
-        try:
-            credentials = {
-                "aws_access_key_id": self.credentials["AccessKeyId"],
-                "aws_secret_access_key": self.credentials["SecretAccessKey"],
-                "aws_session_token": self.credentials["SessionToken"],
-            }
-            return " ".join([f"{key.upper()}={value}" for key, value in credentials.items()])
-        except (KeyError, TypeError) as e:
-            logger.warning(f"Failed to format credentials: {e}. Using default credentials.")
-            return ""
 
     def connect_to_s3(self) -> boto3.client:
         """
@@ -218,33 +222,11 @@ class AWSManager:
     def _ensure_bucket_exists(self) -> None:
         """
         Check if the configured S3 bucket exists. If not, create it.
-        For us-east-1 no LocationConstraint is needed; other regions require it.
+        Delegates to the shared ``ensure_bucket_exists`` helper (single source of truth).
         """
-        try:
-            self.s3_client.head_bucket(Bucket=self.bucket)
-            logger.info(f"S3 bucket '{self.bucket}' already exists.")
-        except ClientError as e:
-            error_code = e.response.get("Error", {}).get("Code", "")
-            if error_code in ("404", "NoSuchBucket"):
-                logger.info(f"S3 bucket '{self.bucket}' not found. Creating it...")
-                try:
-                    if self.region == "us-east-1":
-                        self.s3_client.create_bucket(Bucket=self.bucket)
-                    else:
-                        self.s3_client.create_bucket(
-                            Bucket=self.bucket,
-                            CreateBucketConfiguration={
-                                "LocationConstraint": self.region
-                            },
-                        )
-                    logger.info(f"S3 bucket '{self.bucket}' created successfully in {self.region}.")
-                except ClientError as create_err:
-                    logger.error(f"Failed to create S3 bucket '{self.bucket}': {create_err}")
-                    raise
-            else:
-                # Some other error (e.g. 403 Forbidden) — don't swallow it
-                logger.error(f"Error checking bucket '{self.bucket}': {e}")
-                raise
+        from utils.deployment_utils.file_operations import ensure_bucket_exists
+
+        ensure_bucket_exists(self.s3_client, self.bucket, self.region)
 
     def upload_file_to_s3(self, file_name: str, s3_bucket: str, object_name: str = None) -> None:
         """

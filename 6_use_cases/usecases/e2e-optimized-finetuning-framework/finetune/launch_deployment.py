@@ -1,59 +1,78 @@
-from finetune.services import MultiRegionAWSManager
-from finetune.utils import import_yaml_files, model_deployment
-from finetune.utils.logging_util import get_logger
+from utils import import_yaml_files, model_deployment
+from utils.logging_util import get_logger
 
 logger = get_logger(__name__)
 
 
 def deployment_main(model_name, endpoint_name, s3_folder_existance, profile=None, role=None):
+    """
+    Main deployment function using SageMaker LMI (TensorRT-LLM or vLLM).
 
+    Args:
+        model_name: Training job name (identifies model artifacts in S3).
+        endpoint_name: Desired SageMaker endpoint name.
+        s3_folder_existance: If True, model artifacts already exist in deployment bucket.
+        profile: AWS CLI profile name (optional).
+        role: SageMaker execution role ARN (optional).
+    """
     configs = import_yaml_files()
-    # configs is a dict where keys are YAML file names and values are the parsed content of each YAML file
-    
-    # Add profile to configs if provided
+
+    # Add profile/role to configs if provided
     if profile:
         if "aws_setup" not in configs:
             configs["aws_setup"] = {}
         configs["aws_setup"]["profile_name"] = profile
-    
-    # Add role to configs if provided
+
     if role:
         if "aws_setup" not in configs:
             configs["aws_setup"] = {}
         configs["aws_setup"]["role"] = role
-    
-    logger.info(configs)
+
+    # Apply account-unique names to the default (data) and deployment buckets before
+    # any bucket is read below. Deterministic per AWS account, not randomized.
+    import boto3
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from utils.config_util import apply_account_unique_bucket_names
 
     try:
-        multi_region_aws_manager = MultiRegionAWSManager(configs, is_sagemaker=True)
+        _session = boto3.Session(
+            region_name=configs.get("aws_setup", {}).get("region"),
+            profile_name=profile,
+        )
+        _account_id = _session.client("sts").get_caller_identity()["Account"]
+        apply_account_unique_bucket_names(
+            configs, _account_id, region=configs.get("aws_setup", {}).get("region")
+        )
+    except (BotoCoreError, ClientError, KeyError) as e:
+        logger.warning(
+            f"Could not resolve AWS account ID for unique bucket naming: {e}. "
+            "Using configured bucket names as-is."
+        )
 
-    except Exception as e:
-        error_message = f"Exception caught when connecting to AWS services: {e}"
-        logger.error(error_message)
-        raise Exception(error_message)
-
-    logger.info("successfully connect to aws account")
+    logger.info(f"Starting deployment for model: {model_name}")
+    logger.info(f"Endpoint name: {endpoint_name}")
+    logger.info(f"Engine: {configs.get('deployment', {}).get('engine', 'not configured')}")
 
     # Initialize metadata tracking
-    from finetune.utils.metadata_manager import MetadataManager
+    from utils.metadata_manager import MetadataManager
     metadata = MetadataManager(
         bucket=configs["aws_setup"]["default_bucket"],
-        profile=profile
+        profile=profile,
     )
     logger.info("Metadata tracking initialized for deployment")
 
-    # starting the model deployment
+    # Deploy the model
     model_deployment(
         configs,
         training_job_name=model_name,
         endpoint_name=endpoint_name,
-        multi_region_aws_manager=multi_region_aws_manager,
         s3_folder_existance=s3_folder_existance,
     )
-    
+
     # Save deployment metadata
     metadata.record_deployment(
         model_name=model_name,
-        endpoint_name=endpoint_name
+        endpoint_name=endpoint_name,
     )
     logger.info(f"Deployment metadata saved for endpoint: {endpoint_name}")
