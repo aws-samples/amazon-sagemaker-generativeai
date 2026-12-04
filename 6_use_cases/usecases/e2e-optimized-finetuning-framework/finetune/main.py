@@ -11,11 +11,11 @@ for logger_name in ['sagemaker', 'sagemaker.config', 'sagemaker.jumpstart']:
     logging.getLogger(logger_name).setLevel(logging.CRITICAL)
     logging.getLogger(logger_name).propagate = False
 
-from finetune.constants import TOKENIZERS_PARALLELISM
-from finetune.launch_deployment import deployment_main
-from finetune.launch_training import training_main
-from finetune.utils.config_util import check_configs_and_files
-from finetune.utils.logging_util import get_logger, setup_logging
+from constants import TOKENIZERS_PARALLELISM
+from launch_deployment import deployment_main
+from launch_training import training_main
+from utils.config_util import check_configs_and_files
+from utils.logging_util import get_logger, setup_logging
 
 # Setup logging
 setup_logging("finetune", level=logging.INFO)
@@ -110,8 +110,9 @@ def main() -> None:
                 training_job_name, endpoint_name, s3_folder_existance=False, profile=args.profile, role=args.role
             )
     elif args.deploy:
+        endpoint_name = args.endpoint_name or f"{args.model_name}-endpoint"
         deployment_main(
-            args.model_name, args.endpoint_name, args.s3_folder_existance, profile=args.profile, role=args.role
+            args.model_name, endpoint_name, args.s3_folder_existance, profile=args.profile, role=args.role
         )
 
 

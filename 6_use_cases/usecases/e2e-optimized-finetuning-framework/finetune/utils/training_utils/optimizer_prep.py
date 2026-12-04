@@ -1,8 +1,8 @@
-import importlib
+import importlib.util
 import logging
 
-from finetune.utils.logging_util import get_logger
-from finetune.utils.training_utils.training_constants import NO_DECAY
+from utils.logging_util import get_logger
+from utils.training_utils.training_constants import NO_DECAY
 
 logger = get_logger(__name__)
 
@@ -20,17 +20,17 @@ peft_check = importlib.util.find_spec("peft")
 if peft_check:
     logging.info("loading torch and its components")
     import torch
-    from transformers import AutoModelForSeq2SeqLM, get_linear_schedule_with_warmup
+    from transformers import AutoModelForCausalLM, get_linear_schedule_with_warmup
 
     def setup_optimizer(
-        configs: dict, model: AutoModelForSeq2SeqLM, train_dataloader: torch.utils.data.DataLoader
+        configs: dict, model: AutoModelForCausalLM, train_dataloader: torch.utils.data.DataLoader
     ) -> tuple:
         """
         Set up optimizer and learning rate scheduler for training.
 
         Args:
             configs (dict): Configuration dictionary containing training parameters.
-            model (AutoModelForSeq2SeqLM): The model to optimize.
+            model (AutoModelForCausalLM): The model to optimize.
             train_dataloader (torch.utils.data.DataLoader): The training dataloader for determining steps.
 
         Returns:

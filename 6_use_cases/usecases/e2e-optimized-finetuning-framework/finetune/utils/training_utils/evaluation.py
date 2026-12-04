@@ -1,4 +1,4 @@
-import importlib
+import importlib.util
 import logging
 import os
 from time import time
@@ -10,8 +10,8 @@ import yaml
 from nltk.tokenize import sent_tokenize
 from tqdm import tqdm
 
-from finetune.utils.logging_util import get_logger
-from finetune.utils.training_utils.data_prep import InputDataset
+from utils.logging_util import get_logger
+from utils.training_utils.data_prep import InputDataset
 
 logger = get_logger(__name__)
 
@@ -115,7 +115,7 @@ if peft_check:
     logging.info("loading torch and its components")
     import evaluate
     import torch
-    from transformers import AutoModelForSeq2SeqLM, PreTrainedTokenizerBase
+    from transformers import AutoModelForCausalLM, PreTrainedTokenizerBase
 
     def compute_metrics(
         eval_preds: Tuple[List[str], List[str]], metric_type: str = "lexical"
@@ -180,7 +180,7 @@ if peft_check:
 
     def evaluate_model(
         configs: dict,
-        model: AutoModelForSeq2SeqLM,
+        model: AutoModelForCausalLM,
         eval_dataset: InputDataset,
         eval_dataloader,
         tokenizer: PreTrainedTokenizerBase,
@@ -192,7 +192,7 @@ if peft_check:
 
         Args:
             config (dict): Configuration dictionary.
-            model (AutoModelForSeq2SeqLM): Pre-trained model to evaluate.
+            model (AutoModelForCausalLM): Pre-trained model to evaluate.
             eval_dataset (InputDataset): Dataset for evaluation.
             eval_dataloader: DataLoader for evaluation data.
             tokenizer (PreTrainedTokenizerBase): Tokenizer used for encoding/decoding.
@@ -218,7 +218,6 @@ if peft_check:
                 target[target == -100] = tokenizer.pad_token_id
                 torch.cuda.empty_cache()
 
-                # batch = {k: v.to(configs['training']['device']) for k, v in batch.items()} if not configs['faster_transformer'].get('fasttransformer', True) else {k: v for k, v in batch.items()}
                 batch = {k: v.to(configs["training"]["device"]) for k, v in batch.items()}
                 with torch.no_grad():
                     outputs = model(

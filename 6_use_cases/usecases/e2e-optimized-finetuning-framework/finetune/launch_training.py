@@ -1,12 +1,15 @@
 import os
+import re
+import shutil
+import tempfile
 from typing import Any, Dict, Optional
 
 from sagemaker.huggingface import HuggingFace
 
-from finetune.constants import PEFT_METHODS, TOKENIZERS_PARALLELISM
-from finetune.services import AWSManager
-from finetune.utils import data_generate_main, import_yaml_files, load_env_config
-from finetune.utils.logging_util import get_logger
+from constants import AWS_DLC_ACCOUNT, PEFT_METHODS, TOKENIZERS_PARALLELISM
+from services import AWSManager
+from utils import data_generate_main, import_yaml_files, load_env_config
+from utils.logging_util import get_logger
 
 logger = get_logger(__name__)
 
@@ -114,6 +117,35 @@ def update_dataset(
         logger.info("Using existing training dataset as specified in the configuration.")
 
 
+REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
+# Repo paths shipped to the training container (source_dir is uploaded as a whole).
+TRAINING_SOURCES = ["training_thread.py", "constants.py", "exceptions.py", "utils", "configs"]
+
+
+def stage_training_source() -> str:
+    """Copy the files the training job needs into a temp dir; the caller removes it."""
+    staging_dir = tempfile.mkdtemp(prefix="finetune-source-")
+    for name in TRAINING_SOURCES:
+        src, dst = os.path.join(REPO_ROOT, name), os.path.join(staging_dir, name)
+        if os.path.isdir(src):
+            shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__"))
+        else:
+            shutil.copy2(src, dst)
+    # The HuggingFace DLC pip-installs requirements.txt from source_dir at job start.
+    shutil.copy2(os.path.join(REPO_ROOT, "training_requirements.txt"), os.path.join(staging_dir, "requirements.txt"))
+    return staging_dir
+
+
+def get_training_image_uri(configs: Dict[str, Any], region: str) -> str:
+    """Build the HuggingFace training DLC URI (the v2 SDK's image lookup is outdated)."""
+    pv = configs["training"]["package_versions"]
+    tag = (
+        f"{pv['pytorch_version']}-transformers{pv['transformers_version']}-gpu-"
+        f"{pv['py_version']}-{pv['cuda_version']}-{pv['os_version']}"
+    )
+    return f"{AWS_DLC_ACCOUNT}.dkr.ecr.{region}.amazonaws.com/huggingface-pytorch-training:{tag}"
+
+
 def start_training_job(configs: Dict[str, Any], aws_manager: Any) -> None:
     """
     Start the HuggingFace model fine-tuning job using SageMaker.
@@ -134,21 +166,23 @@ def start_training_job(configs: Dict[str, Any], aws_manager: Any) -> None:
             if configs["training"].get("training_type") in PEFT_METHODS
             else "fft"
         ).replace("_", "-")
-        training_job_name = f"{configs['training']['model_id'].split('/')[-1]}-{training_type}"
+        # SageMaker job names allow only [a-zA-Z0-9-].
+        model_short_name = re.sub(r"[^a-zA-Z0-9-]+", "-", configs["training"]["model_id"].split("/")[-1])
+        training_job_name = f"{model_short_name}-{training_type}"
     logger.info(f"Training job name is: {training_job_name}")
 
     # Create HuggingFace Estimator
+    source_dir = stage_training_source()
     huggingface_estimator = HuggingFace(
-        source_dir=os.path.join(os.path.dirname(__file__), ".."),
-        entry_point=os.path.join("finetune", configs["training"]["train_script"]),
+        source_dir=source_dir,
+        entry_point=configs["training"]["train_script"],
         instance_type=configs["training"]["training_instance"],
         instance_count=1,
         base_job_name=training_job_name,
         role=aws_manager.role,
         sagemaker_session=aws_manager.sagemaker_session,
         volume_size=200,
-        transformers_version=configs["training"]["package_versions"]["transformers_version"],
-        pytorch_version=configs["training"]["package_versions"]["pytorch_version"],
+        image_uri=get_training_image_uri(configs, aws_manager.region),
         py_version=configs["training"]["package_versions"]["py_version"],
         output_path=f"s3://{configs['aws_setup']['default_bucket']}/{configs['data']['s3_root_folder']}/results/",
         disable_profiler=True,
@@ -167,7 +201,10 @@ def start_training_job(configs: Dict[str, Any], aws_manager: Any) -> None:
 
     try:
         logger.info("Submitting training job (wait=False for robust polling)")
-        huggingface_estimator.fit(data_path, wait=False)
+        try:
+            huggingface_estimator.fit(data_path, wait=False)
+        finally:
+            shutil.rmtree(source_dir, ignore_errors=True)
         training_job_name = huggingface_estimator._current_job_name
         logger.info(f"Training job submitted: {training_job_name}")
         
@@ -233,7 +270,7 @@ def training_main(train_dataset_quality_check: bool, profile: str = None, role: 
     aws_manager = connect_to_aws_services(configs, profile, role)
 
     # Initialize metadata tracking
-    from finetune.utils.metadata_manager import MetadataManager
+    from utils.metadata_manager import MetadataManager
     metadata = MetadataManager(
         bucket=configs["aws_setup"]["default_bucket"],
         profile=profile

@@ -1,10 +1,11 @@
-import importlib
+import importlib.util
 import logging
 import os
 import shutil
 
-from finetune.utils.logging_util import get_logger
-from finetune.utils.training_utils.training_constants import PEFT_METHODS
+from utils.logging_util import get_logger
+from utils.training_utils.model_prep import get_model_revision
+from utils.training_utils.training_constants import PEFT_METHODS
 
 logger = get_logger(__name__)
 
@@ -63,10 +64,10 @@ if peft_check:
     logging.info("loading torch and its components")
     import torch
     from peft import PeftConfig, PeftModel
-    from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     def deploy_model_preparation(
-        configs: dict, model: AutoModelForSeq2SeqLM, tokenizer: AutoTokenizer
+        configs: dict, model: AutoModelForCausalLM, tokenizer: AutoTokenizer
     ) -> None:
         """
         Prepares the model and tokenizer for deployment, handling both PEFT (Parameter-Efficient Fine-Tuning) and standard
@@ -74,7 +75,7 @@ if peft_check:
 
         Args:
             configs (dict): Configuration dictionary.
-            model (transformers.AutoModelForSeq2SeqLM): The model to be deployed.
+            model (transformers.AutoModelForCausalLM): The model to be deployed.
             tokenizer (transformers.AutoTokenizer): The tokenizer used with the model.
 
         Raises:
@@ -93,32 +94,33 @@ if peft_check:
             raise e
 
     def prepare_peft_model(
-        configs: dict, model: AutoModelForSeq2SeqLM, tokenizer: AutoTokenizer
+        configs: dict, model: AutoModelForCausalLM, tokenizer: AutoTokenizer
     ) -> None:
         """
         Prepares a PEFT-based model for deployment, including merging, saving, and cleanup.
 
         Args:
             configs (dict): Configuration dictionary.
-            model (AutoModelForSeq2SeqLM): Model to deploy.
+            model (AutoModelForCausalLM): Model to deploy.
             tokenizer (PreTrainedTokenizer): Tokenizer to deploy.
 
         Raises:
             Exception: If merging or file operations fail.
         """
         try:
-            if configs["faster_transformer"]["fasttransformer"]:
-                # Save and merge the PEFT model for Faster Transformer
+            deploy_cfg = configs.get("deployment", {})
+            if deploy_cfg.get("engine"):
+                # Save and merge the PEFT model for optimized deployment
                 model.save_pretrained(configs["model_dir"])
                 peft_config = PeftConfig.from_pretrained(configs["model_dir"])
-                base_model = AutoModelForSeq2SeqLM.from_pretrained(
+                base_model = AutoModelForCausalLM.from_pretrained(
                     peft_config.base_model_name_or_path,
                     return_dict=True,
                     torch_dtype=torch.float16,
                     low_cpu_mem_usage=True,
-                    revision="main",  # Pin to main branch for consistency
+                    revision=get_model_revision(configs),  # Same commit the model trained on
                     trust_remote_code=False,  # Security: disable arbitrary code execution
-                )  # nosec B615 - revision pinned, trust_remote_code disabled
+                )  # nosec B615 - revision from config (commit SHA), trust_remote_code disabled
                 merged_model = PeftModel.from_pretrained(
                     base_model, configs["model_dir"]
                 ).merge_and_unload()
@@ -142,14 +144,14 @@ if peft_check:
             raise e
 
     def prepare_standard_model(
-        configs: dict, model: AutoModelForSeq2SeqLM, tokenizer: AutoTokenizer
+        configs: dict, model: AutoModelForCausalLM, tokenizer: AutoTokenizer
     ) -> None:
         """
         Prepares a standard fine-tuned model for deployment, including saving and copying necessary files.
 
         Args:
             configs (dict): Configuration dictionary.
-            model (AutoModelForSeq2SeqLM): Model to deploy.
+            model (AutoModelForCausalLM): Model to deploy.
             tokenizer (PreTrainedTokenizer): Tokenizer to deploy.
 
         Raises:
@@ -167,13 +169,13 @@ if peft_check:
             raise e
 
     def save_model_and_tokenizer(
-        model: AutoModelForSeq2SeqLM, tokenizer: AutoTokenizer, model_dir: str
+        model: AutoModelForCausalLM, tokenizer: AutoTokenizer, model_dir: str
     ) -> None:
         """
         Saves the model and tokenizer to the specified directory.
 
         Args:
-            model (AutoModelForSeq2SeqLM): Model to save.
+            model (AutoModelForCausalLM): Model to save.
             tokenizer (PreTrainedTokenizer): Tokenizer to save.
             model_dir (str): Directory where the model and tokenizer will be saved.
 

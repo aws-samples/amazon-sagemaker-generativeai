@@ -1,12 +1,11 @@
 import os
-import uuid
 from pathlib import Path
 from typing import Any, Dict
 
 import yaml
 
-from finetune.utils.logging_util import get_logger
-from finetune.utils.training_utils.training_constants import TOKENIZERS_PARALLELISM
+from utils.logging_util import get_logger
+from utils.training_utils.training_constants import TOKENIZERS_PARALLELISM
 
 logger = get_logger(__name__)
 
@@ -14,46 +13,71 @@ logger = get_logger(__name__)
 CONFIGS_DIR: Path = (Path(__file__).resolve().parent.parent / "configs")
 
 # Default base names used in the shipped config templates.
-# If the user hasn't changed these, we append a machine-unique suffix automatically.
+# If the user hasn't changed these, we append an account-derived suffix automatically
+# so bucket names are unique per AWS account (deterministic, not randomized).
 _DEFAULT_BASE_NAMES = {"finetune-blog"}
-_DEFAULT_DEPLOYMENT_BUCKET_NAMES = {"finetune-blog-deployment"}
+_DEFAULT_DEPLOYMENT_BASE_NAMES = {"finetune-blog-deployment"}
 
 
-def _generate_unique_suffix() -> str:
+def _account_region_suffix(account_id: str, region: str) -> str:
     """
-    Generate a short, deterministic, machine-unique suffix derived from the
-    MAC address (uuid.getnode()).  The same machine always produces the same
-    suffix, so S3 names stay stable across runs.
+    Build a deterministic bucket suffix from the AWS account ID and region.
+
+    Including the region keeps names unique per account *and* region — the same
+    account deploying in multiple regions gets distinct buckets (an S3 bucket is
+    tied to one region, so a plain account-only name would collide across regions).
+    The same account+region always yields the same suffix, so names stay stable.
     """
-    mac = uuid.getnode()
-    return format(mac, "012x")[-12:]
+    parts = [str(account_id).strip()]
+    if region:
+        parts.append(str(region).strip().lower())
+    return "-".join(parts)
 
 
-def _apply_unique_bucket_name(configs: Dict[str, Dict[str, Any]]) -> None:
+def apply_account_unique_bucket_names(
+    configs: Dict[str, Dict[str, Any]], account_id: str, region: str = None
+) -> None:
     """
-    Ensure ``default_bucket`` in aws_setup is globally unique by appending a
-    machine-derived suffix when it still carries the shipped default value.
+    Make the shipped-default bucket names unique per AWS account and region by
+    appending ``{account_id}-{region}``, for both the data bucket
+    (``aws_setup.default_bucket``) and the deployment bucket
+    (``deployment.s3_deployment_bucket``).
 
-    Users who manually set a custom bucket name in the YAML are not affected.
+    Deterministic (account/region-derived, never randomized) and idempotent: names
+    that the user has customized, or that already carry the suffix, are left
+    unchanged. Safe to call more than once.
+
+    Args:
+        configs: Parsed configuration dictionary (modified in place).
+        account_id: The AWS account ID (e.g. from STS ``get_caller_identity``).
+        region: The AWS region (e.g. ``us-west-2``). If omitted, only the account
+            ID is used. The data and deployment buckets may use different regions
+            (``aws_setup.region`` vs ``deployment.aws_region``); each is suffixed
+            with its own region when available.
     """
+    if not account_id:
+        logger.warning("No account_id provided; skipping account-unique bucket naming.")
+        return
+
+    # Data bucket — suffixed with the data/region from aws_setup (fallback to the arg).
     aws_cfg = configs.get("aws_setup", {})
-    original_bucket = aws_cfg.get("default_bucket", "")
+    data_bucket = aws_cfg.get("default_bucket", "")
+    if data_bucket in _DEFAULT_BASE_NAMES:
+        data_region = aws_cfg.get("region") or region
+        aws_cfg["default_bucket"] = f"{data_bucket}-{_account_region_suffix(account_id, data_region)}"
+        logger.info(f"Auto-generated account/region-unique default_bucket: {aws_cfg['default_bucket']}")
 
-    if original_bucket not in _DEFAULT_BASE_NAMES:
-        return  # User already customized the bucket name
-
-    suffix = _generate_unique_suffix()
-    new_bucket = f"{original_bucket}-{suffix}"
-    aws_cfg["default_bucket"] = new_bucket
-    logger.info(f"Auto-generated unique default_bucket: {new_bucket}")
-
-    # Also apply to the deployment bucket if it still has the default name
-    ft_cfg = configs.get("faster_transformer", {})
-    deploy_bucket = ft_cfg.get("s3_faster_transformer_bucket", "")
-    if deploy_bucket in _DEFAULT_DEPLOYMENT_BUCKET_NAMES:
-        new_deploy_bucket = f"{deploy_bucket}-{suffix}"
-        ft_cfg["s3_faster_transformer_bucket"] = new_deploy_bucket
-        logger.info(f"Auto-generated unique s3_faster_transformer_bucket: {new_deploy_bucket}")
+    # Deployment bucket — suffixed with the deployment region (fallback to the arg).
+    deploy_cfg = configs.get("deployment", {})
+    deploy_bucket = deploy_cfg.get("s3_deployment_bucket", "")
+    if deploy_bucket in _DEFAULT_DEPLOYMENT_BASE_NAMES:
+        deploy_region = deploy_cfg.get("aws_region") or region
+        deploy_cfg["s3_deployment_bucket"] = (
+            f"{deploy_bucket}-{_account_region_suffix(account_id, deploy_region)}"
+        )
+        logger.info(
+            f"Auto-generated account/region-unique s3_deployment_bucket: {deploy_cfg['s3_deployment_bucket']}"
+        )
 
 
 def _apply_data_defaults(configs: Dict[str, Dict[str, Any]]) -> None:
@@ -139,10 +163,10 @@ def import_yaml_files() -> Dict[str, Dict[str, Any]]:
             logger.error(f"Error loading YAML file '{yaml_file.name}': {e}")
             continue
 
-    # Auto-generate unique S3 bucket name for users who haven't customized it
-    _apply_unique_bucket_name(all_configs)
-
-    # Apply defaults for optional data config fields
+    # Apply defaults for optional data config fields.
+    # NOTE: Account-unique bucket naming is applied separately via
+    # apply_account_unique_bucket_names() once an AWS identity is available,
+    # so this loader stays free of AWS calls.
     _apply_data_defaults(all_configs)
 
     return all_configs

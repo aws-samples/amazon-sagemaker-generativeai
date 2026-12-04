@@ -1,4 +1,4 @@
-import importlib
+import importlib.util
 import logging
 import os
 from functools import partial
@@ -7,7 +7,7 @@ from typing import Dict, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 
-from finetune.utils.logging_util import get_logger
+from utils.logging_util import get_logger
 
 logger = get_logger(__name__)
 
@@ -160,7 +160,9 @@ if peft_check:
             tokenizer: PreTrainedTokenizerBase,
         ) -> Dict[str, Union[list, int]]:
             """
-            Process and tokenize a sample row.
+            Process and tokenize a sample row for causal language modeling.
+            Concatenates input + target into a single sequence, with labels masked
+            (set to -100) for the input portion so loss is only computed on the generation.
 
             Args:
                 sample (dict): A row of the dataset.
@@ -170,16 +172,47 @@ if peft_check:
                 tokenizer (PreTrainedTokenizerBase): Tokenizer for text tokenization.
 
             Returns:
-                dict: Tokenized inputs and labels.
+                dict: Tokenized inputs and labels for causal LM training.
             """
             try:
-                inputs = [prefix + item for item in sample["Input_Info"]]
-                model_inputs = tokenizer(inputs, max_length=max_ip_len, truncation=True)
-                labels = tokenizer(
-                    text_target=sample["Target_Summary"], max_length=max_op_len, truncation=True
-                )
-                model_inputs["labels"] = labels["input_ids"]
-                return model_inputs
+                max_total_len = max_ip_len + max_op_len
+                all_input_ids = []
+                all_attention_mask = []
+                all_labels = []
+
+                for inp, tgt in zip(sample["Input_Info"], sample["Target_Summary"]):
+                    prompt = prefix + inp
+                    full_text = prompt + tgt + tokenizer.eos_token  # teach the model to stop
+
+                    # Tokenize the full concatenated sequence
+                    tokenized = tokenizer(
+                        full_text,
+                        max_length=max_total_len,
+                        truncation=True,
+                        padding=False,
+                    )
+
+                    # Tokenize just the prompt to find where labels should start
+                    prompt_tokenized = tokenizer(
+                        prompt,
+                        max_length=max_ip_len,
+                        truncation=True,
+                        padding=False,
+                    )
+                    prompt_len = len(prompt_tokenized["input_ids"])
+
+                    # Create labels: -100 for prompt tokens, actual ids for target tokens
+                    labels = [-100] * prompt_len + tokenized["input_ids"][prompt_len:]
+
+                    all_input_ids.append(tokenized["input_ids"])
+                    all_attention_mask.append(tokenized["attention_mask"])
+                    all_labels.append(labels)
+
+                return {
+                    "input_ids": all_input_ids,
+                    "attention_mask": all_attention_mask,
+                    "labels": all_labels,
+                }
             except KeyError as e:
                 logger.error(f"Error processing sample: Missing keys {e}")
                 raise
@@ -221,11 +254,16 @@ if peft_check:
                 max_target_len=data_params.get("max_op_len", 128),
             )
 
-            # Create data collator for Seq2Seq
+            # Create data collator for causal LM (pads sequences to same length)
+            # Ensure tokenizer has a pad token for proper batching
+            if tokenizer.pad_token is None:
+                tokenizer.pad_token = tokenizer.eos_token
+
             data_collator = DataCollatorForSeq2Seq(
                 tokenizer=tokenizer,
-                label_pad_token_id=configs["training"]["label_pad_token_id"],
-                padding="longest",
+                padding=True,
+                pad_to_multiple_of=8,
+                label_pad_token_id=-100,
             )
 
             # Create DataLoader for training data

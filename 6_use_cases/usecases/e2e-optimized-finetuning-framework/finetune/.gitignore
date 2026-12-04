@@ -3,6 +3,8 @@
 *.swp
 
 *.DS_Store
+.DS_Store
+**/.DS_Store
 
 __pycache__/
 *.py[cod]
@@ -20,3 +22,39 @@ __pycache__/
 /doc/_apidoc/
 /build
 *.vscode/
+
+# --- ML artifacts (downloaded or generated) ---
+# Local training/deployment output directories (created when run outside SageMaker)
+/model/
+/results/
+model_dir/
+result_dir/
+
+# Model weight / archive formats
+*.tar.gz
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.h5
+*.onnx
+*.ckpt
+
+# Generated dataset splits (keep the sample CSV in data/, ignore generated JSON)
+/data/train.json
+/data/eval.json
+
+# Downloaded model/tokenizer caches
+nltk_data/
+.cache/
+hf_cache/
+
+# Jupyter LSP virtual documents
+.virtual_documents/
+
+# Local virtual environments
+.venv/
+finetune-env/
+
+# Local, untracked working notes and run books (not part of the sample)
+/.local/

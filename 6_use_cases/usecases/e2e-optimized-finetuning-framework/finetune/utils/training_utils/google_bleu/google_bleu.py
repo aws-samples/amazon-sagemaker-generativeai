@@ -20,7 +20,7 @@ import evaluate
 from evaluate import MetricInfo
 from nltk.translate import gleu_score
 
-from finetune.utils.training_utils.google_bleu.tokenizer_13a import Tokenizer13a
+from utils.training_utils.google_bleu.tokenizer_13a import Tokenizer13a
 
 _CITATION = """\
 @misc{wu2016googles,

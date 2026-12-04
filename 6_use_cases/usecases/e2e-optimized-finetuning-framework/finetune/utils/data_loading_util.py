@@ -9,9 +9,9 @@ from botocore.exceptions import ClientError
 from sklearn.model_selection import train_test_split
 
 # Set up logging for debugging and error handling
-from finetune.constants import SEED_DATA_BUCKET, SEED_DATA_ROOT_FOLDER
-from finetune.utils.logging_util import get_logger
-from finetune.utils.training_data_quality_check import NumberAlignmentProcessor
+from constants import SEED_DATA_BUCKET, SEED_DATA_ROOT_FOLDER
+from utils.logging_util import get_logger
+from utils.training_data_quality_check import NumberAlignmentProcessor
 
 logger = get_logger(__name__)
 
